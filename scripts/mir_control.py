@@ -1,4 +1,4 @@
-# Last edited: WINTERMUTE 2026-11-23 — chroma12 pack (E27 dettato chroma adapter)
+# Last edited: WINTERMUTE 2026-11-23 — chroma12 pack (E27 dettato chroma adapter); drums4 pack (E27 drum leg)
 """mir_control.py — MIR-timeseries conditioning for SA3 training (EXPERIMENTS B7,
 Kim direct 2026-08-21: "train some really traditional models, using our mir data as
 conditioners, probably rank 32 DoRAs").
@@ -107,6 +107,8 @@ def pack_channel_index(pack: str):
         return list(range(26))
     if pack == "chroma12":               # E27, W 2026-11-23: eval/e27_build_dettato_packs.py, 12 pitch classes from dettato MIDI, own sidecar via --mir_ctrl_dir
         return list(range(12))
+    if pack == "drums4":                 # E27, W 2026-11-23: eval/e27_build_drum_pack.py, kick / snare+clap+rim / hats / other onset velocities
+        return list(range(4))
     if pack == "contour_l3":             # E24 arm B, W 2026-11-03: eval/e24_build_l3_pack.py, 13 K&P L3 shapes + note-on + sounding
         return list(range(15))
     idx = []
