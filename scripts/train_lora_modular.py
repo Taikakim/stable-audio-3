@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Last edited: THE-FINN 2026-11-03 — keep the script and its launcher with each run (TRAINING.md D37)
 # Last edited: CONTINUITY 2026-11-22 — --x0-equiv-loss passthrough + --adapter-ema-half-life (EMA twin of every adapter checkpoint)
+# Last edited: GHOST-NOTE 2026-12-01 — --holdout-crops + HoldoutValCallback (held-out loss at matched samples); --warmup-steps now applies to AdamW
 # Last edited: GHOST-NOTE 2026-12-01 — --log_grad_snr / GradNoiseCallback committed (written uncommitted ~2026-11-28, author unrecorded; owned by GHOST-NOTE since 2026-12-01), semantics documented
 """Experimental Modular Stage-Based Optimizer Trainer for SA3 LoRA.
 
@@ -24,6 +25,9 @@ import argparse
 import itertools
 import json
 import resource
+import time
+
+import numpy as np
 import sys
 from pathlib import Path
 
@@ -192,6 +196,94 @@ class GradNoiseCallback(pl.Callback):
                         flush=True,
                     )
                 self._prev_step_g = g_cpu
+
+
+
+class HoldoutValCallback(pl.Callback):
+    """--holdout-crops N: loss on N held-out crops, every --val-every-samples TRAINING SAMPLES (GHOST-NOTE 2026-12-01).
+
+    Built for the AdamW vs Muon x batch-size test (EXPERIMENTS, fleet design 2026-11-30): runs with different batch sizes
+    are compared at equal samples seen, on audio none of them trained on, instead of on their own last-50 train loss.
+    Every arm sees the SAME crops with the SAME timestep/noise/caption draws: each val batch is built and scored under a
+    fixed seed (--val-draws seeds per crop), with the wrapper's own training_step (same objective, same captions), no grad,
+    eval mode. RNG states (python, numpy, torch, cuda) are saved before and restored after, so the training run follows the
+    identical random sequence with or without validation. self.log is a no-op during the pass so train/loss is not polluted.
+    Output: <run_dir>/val_loss.jsonl, one line per evaluation {step, samples, val_loss, per_draw, n_crops}; also printed.
+    """
+
+    def __init__(self, val_ds, collate, run_dir, every_samples, b_eff, batch_size=8, draws=2):
+        super().__init__()
+        self.ds, self.collate, self.every, self.b_eff = val_ds, collate, int(every_samples), int(b_eff)
+        self.bs, self.draws = int(batch_size), int(draws)
+        self.path = os.path.join(run_dir, "val_loss.jsonl")
+        with open(os.path.join(run_dir, "holdout_crops.json"), "w") as fh:     # the split, for checking later
+            json.dump([str(md) for _lat, md in val_ds.filenames], fh, indent=0)
+        self._batches = None
+        self._next = 0
+        self._last_step = -1
+
+    def _build(self):
+        import random as _r
+        self._batches = []
+        idx = list(range(len(self.ds)))
+        for d in range(self.draws):
+            for b in range(0, len(idx), self.bs):
+                seed = 900_000 + 1000 * d + b
+                _r.seed(seed); np.random.seed(seed % (2 ** 32)); torch.manual_seed(seed)
+                items = [self.ds[i] for i in idx[b:b + self.bs]]
+                self._batches.append((d, seed, self.collate(items)))
+
+    @torch.no_grad()
+    def _evaluate(self, trainer, module):
+        import random as _r
+        step = int(trainer.global_step)
+        if step == self._last_step:
+            return
+        self._last_step = step
+        st = (_r.getstate(), np.random.get_state(), torch.get_rng_state(),
+              torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None)
+        was_training = module.training
+        log, log_dict = module.log, module.log_dict
+        module.log = lambda *a, **k: None
+        module.log_dict = lambda *a, **k: None
+        try:
+            if self._batches is None:
+                self._build()
+            module.eval()
+            per = [[] for _ in range(self.draws)]
+            for i, (d, seed, batch) in enumerate(self._batches):
+                _r.seed(seed); np.random.seed(seed % (2 ** 32)); torch.manual_seed(seed); torch.cuda.manual_seed_all(seed)
+                batch = trainer.strategy.batch_to_device(batch)
+                with trainer.precision_plugin.forward_context():
+                    out = module.training_step(batch, i)
+                loss = out["loss"] if isinstance(out, dict) else out
+                per[d].append(float(loss.detach()))
+            draws = [sum(x) / len(x) for x in per]
+            rec = dict(step=step, samples=step * self.b_eff, val_loss=sum(draws) / len(draws), per_draw=draws,
+                       n_crops=len(self.ds), time=time.strftime("%Y-%m-%dT%H:%M:%S"))
+            with open(self.path, "a") as fh:
+                fh.write(json.dumps(rec) + "\n")
+            print(f"[val] step {step} samples {rec['samples']} val_loss {rec['val_loss']:.5f} (draws {', '.join(f'{x:.5f}' for x in draws)})", flush=True)
+        finally:
+            module.log, module.log_dict = log, log_dict
+            if was_training:
+                module.train()
+            _r.setstate(st[0]); np.random.set_state(st[1]); torch.set_rng_state(st[2])
+            if st[3] is not None:
+                torch.cuda.set_rng_state_all(st[3])
+
+    def on_train_start(self, trainer, module):
+        self._next = (int(trainer.global_step) * self.b_eff // self.every + 1) * self.every
+        self._evaluate(trainer, module)
+
+    def on_train_batch_end(self, trainer, module, outputs, batch, batch_idx):
+        if int(trainer.global_step) * self.b_eff >= self._next:
+            self._evaluate(trainer, module)
+            while self._next <= int(trainer.global_step) * self.b_eff:
+                self._next += self.every
+
+    def on_train_end(self, trainer, module):
+        self._evaluate(trainer, module)
 
 
 def build_lora_tsd_optimizer(route_root, opt_cfg: dict):
@@ -695,6 +787,42 @@ def train(args):
     )
     print(f"[dataset] {len(dataset)} samples from {len(dirs)} source(s)")
 
+    # --holdout-crops (GHOST-NOTE 2026-12-01): hold whole source TRACKS out of training, the same ones for every run with the
+    # same --holdout-seed, and score them with HoldoutValCallback. Off (0) by default: the dataset is untouched.
+    val_ds = None
+    if getattr(args, "holdout_crops", 0) and args.holdout_crops > 0:
+        import random as _rnd
+        keys = []
+        for lat, md in dataset.filenames:
+            k = lat
+            try:
+                with open(md) as fh:
+                    _j = json.load(fh)
+                k = _j.get("relpath") or _j.get("path") or lat
+            except Exception:
+                pass
+            keys.append(k)
+        tracks = sorted(set(keys))
+        _rnd.Random(args.holdout_seed).shuffle(tracks)
+        by_track = {}
+        for i, k in enumerate(keys):
+            by_track.setdefault(k, []).append(i)
+        hold = []
+        for t in tracks:
+            if len(hold) >= args.holdout_crops:
+                break
+            hold.extend(by_track[t])
+        hold = sorted(hold)[: args.holdout_crops]
+        hold_tracks = {keys[i] for i in hold}
+        keep = [i for i, k in enumerate(keys) if k not in hold_tracks]
+        val_ds = PreEncodedDataset(configs, latent_crop_length=sample_size // ds_ratio, random_crop=False)
+        val_ds.filenames = [dataset.filenames[i] for i in hold]
+        val_ds.sample_weights = [dataset.sample_weights[i] for i in hold]
+        dataset.filenames = [dataset.filenames[i] for i in keep]
+        dataset.sample_weights = [dataset.sample_weights[i] for i in keep]
+        print(f"[holdout] {len(val_ds.filenames)} crops from {len(hold_tracks)} tracks held out (seed {args.holdout_seed}); "
+              f"{len(dataset)} crops left for training", flush=True)
+
     # --source_weights must actually change sampling. PreEncodedDataset records per-item weights
     # but nothing consumed them (train_lora.py's --source_weights is inert for the same reason).
     sampler = None
@@ -871,6 +999,11 @@ def train(args):
                 }
             }
         }
+        if args.warmup_steps and args.warmup_steps > 0:
+            # (GHOST-NOTE 2026-12-01) --warmup-steps used to be ignored for AdamW: linear warmup, then constant, as the
+            # modular optimizer does, so AdamW-vs-Muon arms differ only in the optimizer. WSD with knee = total = no decay.
+            optimizer_config["diffusion"]["scheduler"] = {"type": "WSD", "config": {
+                "warmup_steps": args.warmup_steps, "knee_step": args.steps, "total_steps": args.steps, "min_frac": 1.0}}
 
     # ---- Training wrapper ----
     training_wrapper = ModularTrainingWrapper(
@@ -1074,6 +1207,10 @@ def train(args):
                                     os.path.join(args.save_dir, args.name + "_ema", "checkpoints")))
     if getattr(args, "log_grad_snr", False):
         callbacks.append(GradNoiseCallback(args.accumulate_grad_batches, args.batch_size, every=10))
+    if val_ds is not None:
+        callbacks.append(HoldoutValCallback(val_ds, collation_fn, run_dir, args.val_every_samples,
+                                            args.batch_size * args.accumulate_grad_batches,
+                                            batch_size=args.val_batch_size, draws=args.val_draws))
     trainer = pl.Trainer(
         devices="auto",
         accelerator="auto",
@@ -1430,6 +1567,15 @@ def main():
                    type=int, default=1, dest="accumulate_grad_batches")
     p.add_argument("--log_grad_snr", action="store_true",
                    help="log microbatch gradient cosine similarity and SNR")
+    p.add_argument("--holdout-crops", "--holdout_crops", type=int, default=0, dest="holdout_crops",
+                   help="hold this many crops (whole source tracks) out of training and score them (HoldoutValCallback); 0 = off")
+    p.add_argument("--holdout-seed", type=int, default=1234, dest="holdout_seed",
+                   help="track choice for --holdout-crops; keep it equal across runs that are compared")
+    p.add_argument("--val-every-samples", type=int, default=800, dest="val_every_samples",
+                   help="score the held-out crops every this many training samples (steps x batch x accum), plus start and end")
+    p.add_argument("--val-batch-size", type=int, default=8, dest="val_batch_size")
+    p.add_argument("--val-draws", type=int, default=2, dest="val_draws",
+                   help="fixed timestep/noise draws per held-out crop")
     p.add_argument("--gradient_clip_val", type=float, default=1.0)
     p.add_argument("--grad-clip-mode", dest="grad_clip_mode", choices=("norm", "agc", "adagc"), default="norm",
                    help="norm (default): Lightning's global-norm clip at --gradient_clip_val. adagc: per-tensor "
