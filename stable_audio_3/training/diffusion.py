@@ -1233,12 +1233,28 @@ class DiffusionCondTrainingWrapper(pl.LightningModule):
         # Consumed when AdaGC is built lazily at the first clipping call of the resumed run.
         self._adagc_pending = checkpoint.get('adagc_state')
         if self.lora_config is not None and 'state_dict' in checkpoint:
-            sd = checkpoint['state_dict']
-            if any(not k.startswith("diffusion.") for k in sd.keys()):
-                checkpoint['state_dict'] = {
-                    (f"diffusion.{k}" if not k.startswith("diffusion.") else k): v
-                    for k, v in sd.items()
-                }
+            # on_save_checkpoint writes keys relative to self.diffusion.model ('model.…', incl. modular_local_embeds) and to
+            # self.diffusion.conditioner ('conditioners.…'); Lightning loads them relative to the wrapper root.
+            # GHOST-NOTE 2026-12-01: the previous remap ('diffusion.' + k, 2026-10-26) gave 'diffusion.model.<x>' where the live
+            # name is 'diffusion.model.model.<x>'. With strict_loading=False (every --resume_ckpt) Lightning skipped every adapter
+            # key without a word, so each resume since then restarted from a FRESH adapter with the old optimizer state and
+            # step count (found on goa_dion_wd05_ep10 arm 02: the checkpoint written at the resume point has lora_B == 0).
+            def _full(k):
+                if k.startswith("diffusion."):
+                    return k
+                if k.startswith(("conditioner.", "conditioners.")):
+                    return f"diffusion.conditioner.{k}"
+                return f"diffusion.model.{k}"
+            sd = {_full(k): v for k, v in checkpoint['state_dict'].items()}
+            checkpoint['state_dict'] = sd
+            # Fail loudly rather than train a fresh adapter under a resumed step count.
+            live = [n for n, p in self.named_parameters() if p.requires_grad]
+            missing = [n for n in live if n not in sd]
+            if missing:
+                raise RuntimeError(
+                    f"[resume] {len(missing)} of {len(live)} trainable tensors have no key in the checkpoint "
+                    f"(e.g. {missing[:3]}); refusing to resume, it would start from a fresh adapter")
+            print(f"[resume] all {len(live)} trainable tensors found in the checkpoint", flush=True)
 
     # ------------------------------------------------------------------
     # FusionOpt Schedule-Free lifecycle hooks
