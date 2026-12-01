@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Last edited: THE-FINN 2026-11-03 — keep the script and its launcher with each run (TRAINING.md D37)
 # Last edited: CONTINUITY 2026-11-22 — --x0-equiv-loss passthrough + --adapter-ema-half-life (EMA twin of every adapter checkpoint)
+# Last edited: GHOST-NOTE 2026-12-01 — --log_grad_snr / GradNoiseCallback committed (written uncommitted ~2026-11-28, author unrecorded; owned by GHOST-NOTE since 2026-12-01), semantics documented
 """Experimental Modular Stage-Based Optimizer Trainer for SA3 LoRA.
 
 A standalone copy of train_lora.py, stripped of research-specific features (glitch,
@@ -114,6 +115,83 @@ def load_model(model_name: str, device: torch.device,
 class ExceptionCallback(pl.Callback):
     def on_exception(self, trainer, module, err):
         print(f"{type(err).__name__}: {err}")
+
+
+class GradNoiseCallback(pl.Callback):
+    """--log_grad_snr: gradient-noise meter, logged as '[GradNoise] step N (B_eff=.., accum=..): cos=.. snr=..'.
+
+    Produced the Series A/B/C noise numbers (docs/big-batch-tests-handover-2026-11-30.md). Read it with care (docs/logging.md 2b):
+      accum > 1: every `every` steps, the k = accum microbatch gradients of ONE step are recovered by differencing the accumulated
+                 .grad; cos = mean pairwise cosine between those MICROBATCH (batch_size) gradients, snr = |mean| / rms deviation.
+                 So cos describes a batch_size gradient, whatever B_eff is; pure noise gives cos ~0 and snr ~ 1/sqrt(k-1).
+      accum = 1: cos = cosine between two full-step gradients `2*every` steps apart (mixes noise with trajectory drift);
+                 snr is printed as 0.000 and means "not measured". Not comparable with the accum > 1 numbers.
+    Only the first 24 trainable >=2-D lora_A/lora_B tensors are sampled (early blocks), not the whole adapter.
+    Output format kept as-is so new logs stay comparable with the series above.
+    """
+
+    def __init__(self, accum: int, batch_size: int, every: int = 10):
+        super().__init__()
+        self.accum = max(1, int(accum))
+        self.batch_size = int(batch_size)
+        self.every = max(1, int(every))
+        self._probe = None
+        self._prev_snap = None
+        self._micros = []
+        self._prev_step_g = None
+
+    def _flat(self, module):
+        if self._probe is None:
+            self._probe = [
+                p for n, p in module.named_parameters()
+                if p.requires_grad and p.ndim >= 2 and ("lora_A" in n or "lora_B" in n)
+            ][:24]
+            if not self._probe:
+                self._probe = [p for p in module.parameters() if p.requires_grad and p.ndim >= 2][:24]
+        parts = [p.grad.detach().float().flatten() for p in self._probe if p.grad is not None]
+        return torch.cat(parts) if parts else None
+
+    def on_after_backward(self, trainer, module):
+        g = self._flat(module)
+        if g is None:
+            return
+        if self.accum > 1:
+            if trainer.global_step % self.every != 0:
+                return
+            mg = (g - self._prev_snap) * self.accum if self._prev_snap is not None else g * self.accum
+            self._micros.append(mg.cpu())
+            self._prev_snap = g
+
+    def on_before_optimizer_step(self, trainer, module, optimizer):
+        step = trainer.global_step
+        if self.accum > 1:
+            if len(self._micros) >= 2:
+                st = torch.stack(self._micros)
+                mu = st.mean(dim=0)
+                cos_vals = [
+                    float(torch.nn.functional.cosine_similarity(self._micros[i], self._micros[j], dim=0))
+                    for i in range(len(self._micros))
+                    for j in range(i + 1, len(self._micros))
+                ]
+                snr = float(mu.norm() / ((st - mu).pow(2).sum(dim=1).mean().sqrt() + 1e-9))
+                print(
+                    f"[GradNoise] step {step} (B_eff={self.batch_size * self.accum}, accum={self.accum}): "
+                    f"cos={float(sum(cos_vals) / len(cos_vals)):+.3f} snr={snr:.3f}",
+                    flush=True,
+                )
+            self._micros.clear()
+            self._prev_snap = None
+        elif step % (self.every * 2) == 0:
+            g = self._flat(module)
+            if g is not None:
+                g_cpu = g.cpu()
+                if self._prev_step_g is not None:
+                    c = float(torch.nn.functional.cosine_similarity(g_cpu, self._prev_step_g, dim=0))
+                    print(
+                        f"[GradNoise] step {step} (B_eff={self.batch_size}, accum=1): cos={c:+.3f} snr=0.000",
+                        flush=True,
+                    )
+                self._prev_step_g = g_cpu
 
 
 def build_lora_tsd_optimizer(route_root, opt_cfg: dict):
@@ -994,6 +1072,8 @@ def train(args):
     if args.adapter_ema_half_life and args.adapter_ema_half_life > 0:
         callbacks.append(AdapterEMA(args.adapter_ema_half_life, args.checkpoint_every,
                                     os.path.join(args.save_dir, args.name + "_ema", "checkpoints")))
+    if getattr(args, "log_grad_snr", False):
+        callbacks.append(GradNoiseCallback(args.accumulate_grad_batches, args.batch_size, every=10))
     trainer = pl.Trainer(
         devices="auto",
         accelerator="auto",
@@ -1348,6 +1428,8 @@ def main():
     p.add_argument("--batch_size", "--batch-size", type=int, default=8, dest="batch_size")
     p.add_argument("--accumulate_grad_batches", "--accumulate-grad-batches",
                    type=int, default=1, dest="accumulate_grad_batches")
+    p.add_argument("--log_grad_snr", action="store_true",
+                   help="log microbatch gradient cosine similarity and SNR")
     p.add_argument("--gradient_clip_val", type=float, default=1.0)
     p.add_argument("--grad-clip-mode", dest="grad_clip_mode", choices=("norm", "agc", "adagc"), default="norm",
                    help="norm (default): Lightning's global-norm clip at --gradient_clip_val. adagc: per-tensor "
