@@ -3,6 +3,7 @@
 # Last edited: CONTINUITY 2026-11-22 — --x0-equiv-loss passthrough + --adapter-ema-half-life (EMA twin of every adapter checkpoint)
 # Last edited: GHOST-NOTE 2026-12-01 — --holdout-crops + HoldoutValCallback (held-out loss at matched samples); --warmup-steps now applies to AdamW
 # Last edited: GHOST-NOTE 2026-12-01 — --log_grad_snr / GradNoiseCallback committed (written uncommitted ~2026-11-28, author unrecorded; owned by GHOST-NOTE since 2026-12-01), semantics documented
+# Last edited: WINTERMUTE 2026-12-03 — --modular-adam-momentum (pin the scalar Adam momentum while --modular-beta1 varies)
 """Experimental Modular Stage-Based Optimizer Trainer for SA3 LoRA.
 
 A standalone copy of train_lora.py, stripped of research-specific features (glitch,
@@ -913,6 +914,8 @@ def train(args):
                         "state_dtype": args.modular_state_dtype,
                         "ns_batch": args.modular_ns_batch,
                         "strict_group_lrs": not getattr(args, "allow_uniform_lr", False),
+                        **({"adam_momentum": args.modular_adam_momentum}
+                           if args.modular_adam_momentum is not None else {}),
                     },
                     "param_groups": {
                         "default_whitening": args.modular_whitening,
@@ -1499,6 +1502,10 @@ def main():
     mod.add_argument("--modular-beta1", type=float, default=0.9,
                      dest="modular_beta1",
                      help="Momentum beta (default: 0.9)")
+    mod.add_argument("--modular-adam-momentum", type=float, default=None,
+                     dest="modular_adam_momentum",
+                     help="Momentum of the scalar Adam group (--modular-scalar-opt adam). Default: None = follow "
+                          "--modular-beta1 (historical). Set it to vary the matrix momentum alone.")
     mod.add_argument("--modular-beta-precond", type=float, default=0.95,
                      dest="modular_beta_precond",
                      help="Preconditioner covariance EMA beta (default: 0.95)")
