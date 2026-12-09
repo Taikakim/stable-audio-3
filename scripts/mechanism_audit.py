@@ -47,6 +47,8 @@ _MECHANISMS = {
     "comp/radial_brake_scale":("radial brake",                  1.0, "--modular-radial-brake"),
     "comp/sf_ck":             ("Schedule-Free averaging c_k",   1.0, "--modular-schedule-free"),
     "comp/normuon_gain":      ("NorMuon row scaling",           1.0, "--modular-normuon"),
+    "comp/spectral_slow_rel": ("MuonM flat-subspace slow mom",  0.0, "--modular-spectral-slow-beta"),
+    "comp/adam_slow_rel":     ("AdEMAMix scalar slow mom",      0.0, "--modular-adam-slow-beta"),
 }
 
 _TOL = 1e-9
@@ -143,6 +145,21 @@ def audit_args(args) -> list[str]:
                     "runtime audit below to report it INERT; see "
                     "docs/POLYAK_STEP_SIZE_AND_VELOCITY_DYNAMICS.md section 5.")
 
+    spec_sb = float(g("modular_spectral_slow_beta", 0.0) or 0.0)
+    spec_sw = float(g("modular_spectral_slow_weight", 0.2) or 0.0)
+    if spec_sb > 0.0 and spec_sw <= 0.0:
+        warn.append("--modular-spectral-slow-beta > 0 but --modular-spectral-slow-weight is 0: "
+                    "the MuonM flat-subspace slow buffer updates without contributing to the step.")
+
+    adam_sb = float(g("modular_adam_slow_beta", 0.0) or 0.0)
+    adam_sw = float(g("modular_adam_slow_weight", 0.25) or 0.0)
+    if adam_sb > 0.0 and g("modular_scalar_opt", "sign") != "adam":
+        warn.append("--modular-adam-slow-beta > 0 but --modular-scalar-opt is not 'adam': "
+                    "no group_type='adam' exists, so scalar AdEMAMix slow momentum never runs.")
+    elif adam_sb > 0.0 and adam_sw <= 0.0:
+        warn.append("--modular-adam-slow-beta > 0 but --modular-adam-slow-weight is 0: "
+                    "the scalar slow EMA updates without contributing to the step.")
+
     return warn
 
 
@@ -167,6 +184,8 @@ class MechanismAuditCallback(pl.Callback):
             "comp/radial_brake_scale": float(g("modular_radial_brake", 1.0) or 1.0) < 1.0,
             "comp/sf_ck": bool(g("modular_schedule_free", False)),
             "comp/normuon_gain": bool(g("modular_normuon", True)),
+            "comp/spectral_slow_rel": float(g("modular_spectral_slow_beta", 0.0) or 0.0) > 0.0,
+            "comp/adam_slow_rel": float(g("modular_adam_slow_beta", 0.0) or 0.0) > 0.0,
             "_vadd_tier1": bool(vadd and (g("var_barrier_weight", 0.0) or 0.0) > 0),
         }
 

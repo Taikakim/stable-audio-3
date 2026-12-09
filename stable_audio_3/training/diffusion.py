@@ -1219,7 +1219,8 @@ class DiffusionCondTrainingWrapper(pl.LightningModule):
             checkpoint['state_dict'] = {
                 **get_lora_state_dict(self.diffusion.model),
                 **get_lora_state_dict(self.diffusion.conditioner),
-                **{k: v for k, v in self.diffusion.model.state_dict().items() if "modular_local_embeds" in k}
+                **{k: v for k, v in self.diffusion.model.state_dict().items() if "modular_local_embeds" in k},
+                **{k: v for k, v in self.diffusion.conditioner.state_dict().items() if "mir_ctrl" in k},
             }
             checkpoint['lora_config'] = self.lora_config
             checkpoint.update(resume_state)
