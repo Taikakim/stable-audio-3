@@ -4,6 +4,7 @@
 # Last edited: GHOST-NOTE 2026-12-01 — --holdout-crops + HoldoutValCallback (held-out loss at matched samples); --warmup-steps now applies to AdamW
 # Last edited: GHOST-NOTE 2026-12-01 — --log_grad_snr / GradNoiseCallback committed (written uncommitted ~2026-11-28, author unrecorded; owned by GHOST-NOTE since 2026-12-01), semantics documented
 # Last edited: WINTERMUTE 2026-12-03 — --modular-adam-momentum (pin the scalar Adam momentum while --modular-beta1 varies)
+# Last edited: WINTERMUTE 2026-12-09 — --lr-schedule cosine (WSD scheduler, also for ModularOptimizer); --grad-noise-scale (McCandlish B_simple, all trainable params, ctrl vs adapter)
 """Experimental Modular Stage-Based Optimizer Trainer for SA3 LoRA.
 
 A standalone copy of train_lora.py, stripped of research-specific features (glitch,
@@ -198,6 +199,70 @@ class GradNoiseCallback(pl.Callback):
                     )
                 self._prev_step_g = g_cpu
 
+
+
+class GradNoiseScaleCallback(pl.Callback):
+    """--grad-noise-scale (W 2026-12-09): McCandlish et al. 2018 "simple noise scale" B_simple = tr(Sigma) / |G|^2, in SAMPLES.
+
+    Needs accumulate_grad_batches k >= 2. Every `every` optimizer steps, the k microbatch gradients (batch b) of ONE step are
+    recovered by differencing the accumulated .grad (Lightning divides the loss by k, so the final .grad is their mean), over ALL
+    trainable parameters, split into groups: ctrl (mir_ctrl processor + per-block inlets) and adapter (everything else).
+      gs = mean_i |g_i|^2 (batch b),  gb = |mean_i g_i|^2 (batch k*b)
+      |G|^2 ~ (k*gb - gs)/(k-1),  tr(Sigma) ~ b*k*(gs - gb)/(k-1),  B_simple = b*k*(gs - gb)/(k*gb - gs)
+    Single readings are noisy (the |G|^2 estimate can go negative); pool gs and gb over many readings before dividing.
+    Log line: '[GradNoiseScale] step N b=.. k=.. <group>: gs=.. gb=.. B=..' (B = per-reading value, None if |G|^2 <= 0).
+    Below B_simple extra batch mostly averages noise away (more batch pays ~linearly); far above it, extra batch is wasted.
+    """
+
+    def __init__(self, accum: int, batch_size: int, every: int = 10):
+        super().__init__()
+        self.k = max(1, int(accum))
+        self.b = int(batch_size)
+        self.every = max(1, int(every))
+        self._params = None
+        self._prev = None
+        self._gs = None
+
+    def _setup(self, module):
+        if self._params is None:
+            self._params = [(("ctrl" if "mir_ctrl" in n else "adapter"), p)
+                            for n, p in module.named_parameters() if p.requires_grad]
+
+    def on_after_backward(self, trainer, module):
+        if self.k < 2 or trainer.global_step % self.every != 0:
+            return
+        self._setup(module)
+        if self._prev is None:
+            self._prev = [None] * len(self._params)
+            self._gs = {"ctrl": 0.0, "adapter": 0.0}
+        with torch.no_grad():
+            for i, (grp, p) in enumerate(self._params):
+                if p.grad is None:
+                    continue
+                g = p.grad.detach().float()
+                mg = (g - self._prev[i]) * self.k if self._prev[i] is not None else g * self.k
+                self._gs[grp] += float(mg.pow(2).sum())
+                self._prev[i] = g.clone()
+
+    def on_before_optimizer_step(self, trainer, module, optimizer):
+        if self._prev is None:
+            return
+        gb = {"ctrl": 0.0, "adapter": 0.0}
+        with torch.no_grad():
+            for grp, p in self._params:
+                if p.grad is not None:
+                    gb[grp] += float(p.grad.detach().float().pow(2).sum())
+        parts = []
+        for grp in ("all", "ctrl", "adapter"):
+            gs = (self._gs["ctrl"] + self._gs["adapter"]) if grp == "all" else self._gs[grp]
+            g_b = (gb["ctrl"] + gb["adapter"]) if grp == "all" else gb[grp]
+            gs /= self.k
+            den = self.k * g_b - gs
+            B = (self.b * self.k * (gs - g_b) / den) if den > 0 else None
+            parts.append(f"{grp}: gs={gs:.4e} gb={g_b:.4e} B={B:.1f}" if B is not None else f"{grp}: gs={gs:.4e} gb={g_b:.4e} B=None")
+        print(f"[GradNoiseScale] step {trainer.global_step} b={self.b} k={self.k} " + " | ".join(parts), flush=True)
+        self._prev = None
+        self._gs = None
 
 
 class HoldoutValCallback(pl.Callback):
@@ -409,8 +474,12 @@ class ModularTrainingWrapper(DiffusionCondTrainingWrapper):
             # with lora_B by prefix (CONTRACT.md), so it must be constructed here.
             opt_cfg = diffusion_opt_config['optimizer'].get('config', {})
             # Same route root as the ModularOptimizer branch below, so conditioner LoRA
-            # params are included when training a LoRA/DoRA adapter.
-            route_root = self.diffusion if self.lora_config is not None else self.diffusion.model
+            # or standalone conditioner processors (e.g. TemporalMorphProcessor at --rank 0) are included.
+            has_cond_trainable = (
+                getattr(self.diffusion, "conditioner", None) is not None
+                and any(p.requires_grad for p in self.diffusion.conditioner.parameters())
+            )
+            route_root = self.diffusion if (self.lora_config is not None or has_cond_trainable) else self.diffusion.model
             optimizer = build_lora_tsd_optimizer(route_root, opt_cfg)
 
             try:
@@ -438,8 +507,13 @@ class ModularTrainingWrapper(DiffusionCondTrainingWrapper):
         opt_cfg = diffusion_opt_config['optimizer'].get('config', {})
         pg_cfg = diffusion_opt_config['optimizer'].get('param_groups', {}) or {}
 
-        # Route over the whole self.diffusion so conditioner LoRA params are included
-        route_root = self.diffusion if self.lora_config is not None else self.diffusion.model
+        # Route over the whole self.diffusion whenever LoRA or standalone conditioner modules
+        # (e.g. MirCtrlConditioner TemporalMorphProcessor under --rank 0) have trainable params.
+        has_cond_trainable = (
+            getattr(self.diffusion, "conditioner", None) is not None
+            and any(p.requires_grad for p in self.diffusion.conditioner.parameters())
+        )
+        route_root = self.diffusion if (self.lora_config is not None or has_cond_trainable) else self.diffusion.model
         opt_params = build_modular_param_groups(route_root, **pg_cfg)
 
         try:
@@ -717,14 +791,25 @@ def train(args):
         from mir_control import (MirCtrlConditioner, install_mir_control,
                                  pack_channel_index)
         _n_ch = len(pack_channel_index(args.mir_ctrl_pack))
+        _inlet_ch = args.mir_ctrl_proc_dim if args.mir_ctrl_processor in ("temporal", "temporal_centered") else _n_ch
+        _drop_idx = (6, 12, 19) if args.mir_ctrl_pack == "kp_hier" else ()
+        _zero_idx = tuple(int(x) for x in args.mir_ctrl_zero_channels.split(",") if x.strip()) if args.mir_ctrl_zero_channels else ()
         _tfm = model.model.model.transformer
-        _ctrl_params = install_mir_control(model, _tfm, n_channels=_n_ch,
+        _ctrl_params = install_mir_control(model, _tfm, n_channels=_inlet_ch,
                                            blocks=args.mir_ctrl_blocks)
         model.conditioner.conditioners["mir_ctrl"] = MirCtrlConditioner(
-            n_channels=_n_ch, dropout_prob=args.mir_ctrl_dropout)
-        print(f"[mir_ctrl] pack={args.mir_ctrl_pack} ({_n_ch} ch) source={args.mir_ctrl_source} "
-              f"dropout={args.mir_ctrl_dropout} -> modular local-cond proj "
-              f"({sum(p.numel() for p in _ctrl_params):,} new trainable params)")
+            n_channels=_n_ch,
+            dropout_prob=args.mir_ctrl_dropout,
+            processor=args.mir_ctrl_processor,
+            proc_dim=args.mir_ctrl_proc_dim,
+            group_dropout_prob=args.mir_ctrl_group_dropout,
+            drop_channel_indices=_drop_idx,
+            zero_channel_indices=_zero_idx,
+        )
+        _proc_params = list(model.conditioner.conditioners["mir_ctrl"].parameters())
+        print(f"[mir_ctrl] pack={args.mir_ctrl_pack} ({_n_ch} ch -> proc={args.mir_ctrl_processor}:{_inlet_ch}) "
+              f"source={args.mir_ctrl_source} dropout={args.mir_ctrl_dropout} gdrop={args.mir_ctrl_group_dropout} "
+              f"-> inlet={sum(p.numel() for p in _ctrl_params):,} + proc={sum(p.numel() for p in _proc_params):,} params")
 
     sample_rate = model.sample_rate
     ds_ratio = model.pretransform.downsampling_ratio
@@ -857,17 +942,19 @@ def train(args):
     if args.lora_checkpoint:
         lora_state_dict, _ = load_lora_checkpoint(args.lora_checkpoint)
 
-    lora_config = {
-        "rank": args.rank,
-        "alpha": args.lora_alpha if args.lora_alpha is not None else args.rank,
-        "adapter_type": args.adapter_type,
-        "dropout": args.dropout,
-        "include": args.include,
-        # the control projections are their OWN trainable modules; a dora-rows wrap of a zero-init
-        # Linear freezes the zero base and the inlet stays dead (train_lora.py, 2026-08-21)
-        "exclude": ((list(args.exclude) if args.exclude else []) + ["modular_local_embeds"]
-                    if args.mir_ctrl_pack else args.exclude),
-    }
+    lora_config = None
+    if args.rank > 0:
+        lora_config = {
+            "rank": args.rank,
+            "alpha": args.lora_alpha if args.lora_alpha is not None else args.rank,
+            "adapter_type": args.adapter_type,
+            "dropout": args.dropout,
+            "include": args.include,
+            # the control projections are their OWN trainable modules; a dora-rows wrap of a zero-init
+            # Linear freezes the zero base and the inlet stays dead (train_lora.py, 2026-08-21)
+            "exclude": ((list(args.exclude) if args.exclude else []) + ["modular_local_embeds", "mir_ctrl"]
+                        if args.mir_ctrl_pack else args.exclude),
+        }
 
     # ---- Optimizer config ----
     _wd = args.weight_decay if args.weight_decay is not None else 0.01
@@ -914,6 +1001,11 @@ def train(args):
                         "state_dtype": args.modular_state_dtype,
                         "ns_batch": args.modular_ns_batch,
                         "strict_group_lrs": not getattr(args, "allow_uniform_lr", False),
+                        "spectral_slow_beta": args.modular_spectral_slow_beta,
+                        "spectral_slow_weight": args.modular_spectral_slow_weight,
+                        "spectral_sharp_frac": args.modular_spectral_sharp_frac,
+                        "adam_slow_beta": args.modular_adam_slow_beta,
+                        "adam_slow_weight": args.modular_adam_slow_weight,
                         **({"adam_momentum": args.modular_adam_momentum}
                            if args.modular_adam_momentum is not None else {}),
                     },
@@ -1007,6 +1099,16 @@ def train(args):
             # modular optimizer does, so AdamW-vs-Muon arms differ only in the optimizer. WSD with knee = total = no decay.
             optimizer_config["diffusion"]["scheduler"] = {"type": "WSD", "config": {
                 "warmup_steps": args.warmup_steps, "knee_step": args.steps, "total_steps": args.steps, "min_frac": 1.0}}
+
+    if getattr(args, "lr_schedule", "constant") == "cosine":   # W 2026-12-09
+        _mod = args.optimizer == "modular"
+        if _mod and args.modular_schedule_free:
+            print("[lr-schedule] WARNING: cosine on top of Schedule-Free; pass --modular-no-schedule-free for a plain cosine run", flush=True)
+        _w = int(args.warmup_steps or 0)
+        optimizer_config["diffusion"]["scheduler"] = {"type": "WSD", "config": {
+            "warmup_steps": 0 if _mod else _w, "knee_step": _w, "total_steps": args.steps, "min_frac": args.lr_min_frac}}
+        print(f"[lr-schedule] cosine: warmup {_w} ({'optimizer-internal' if _mod else 'scheduler'}), then cosine to "
+              f"{args.lr_min_frac} x lr at step {args.steps}", flush=True)
 
     # ---- Training wrapper ----
     training_wrapper = ModularTrainingWrapper(
@@ -1138,6 +1240,11 @@ def train(args):
             finally:
                 cond_mod.train(was_training)
 
+    if args.rank == 0:
+        model.model.requires_grad_(False)
+        model.conditioner.requires_grad_(False)
+        print("[rank=0] Froze base DiT + base conditioners (training mir_ctrl inlet/processor only)")
+
     if args.mir_ctrl_pack:
         # the wrapper's LoRA branch ran self.diffusion.model.requires_grad_(False), which re-froze the
         # projections installed above; flip them back on so the optimizer's param groups see them
@@ -1146,7 +1253,12 @@ def train(args):
             if "modular_local_embeds" in _n:
                 _p.requires_grad_(True)
                 _n_on += 1
-        print(f"[modular_local_embeds] re-enabled {_n_on} projection param tensors after wrapper freeze")
+        _n_proc = 0
+        if "mir_ctrl" in model.conditioner.conditioners:
+            for _p in model.conditioner.conditioners["mir_ctrl"].parameters():
+                _p.requires_grad_(True)
+                _n_proc += 1
+        print(f"[modular_local_embeds] re-enabled {_n_on} inlet + {_n_proc} processor param tensors")
 
     callbacks = [ckpt_callback, exc_callback, pl.callbacks.ModelSummary(max_depth=2)]
     if args.mir_ctrl_pack:
@@ -1210,6 +1322,8 @@ def train(args):
                                     os.path.join(args.save_dir, args.name + "_ema", "checkpoints")))
     if getattr(args, "log_grad_snr", False):
         callbacks.append(GradNoiseCallback(args.accumulate_grad_batches, args.batch_size, every=10))
+    if getattr(args, "grad_noise_scale", 0):
+        callbacks.append(GradNoiseScaleCallback(args.accumulate_grad_batches, args.batch_size, every=args.grad_noise_scale))
     if val_ds is not None:
         callbacks.append(HoldoutValCallback(val_ds, collation_fn, run_dir, args.val_every_samples,
                                             args.batch_size * args.accumulate_grad_batches,
@@ -1332,6 +1446,14 @@ def main():
                         "default 12-23 = W's layer-map union (rhythm 12-19, acoustic 16-23)")
     p.add_argument("--mir_ctrl_ablation_every", type=int, default=500,
                    help="steps between control-ablation measurements (true/shuffled/zero)")
+    p.add_argument("--mir_ctrl_processor", default="none", choices=("none", "temporal", "temporal_centered"),
+                   help="optional temporal sequence encoder in MirCtrlConditioner before DiT readouts")
+    p.add_argument("--mir_ctrl_proc_dim", type=int, default=256,
+                   help="hidden/output dim of temporal morph processor (default 256)")
+    p.add_argument("--mir_ctrl_group_dropout", type=float, default=0.0,
+                   help="per-item dropout prob for optional radius/pitch_centered channels in kp_hier")
+    p.add_argument("--mir_ctrl_zero_channels", default=None,
+                   help="comma-separated channel indices to force to 0.0 (e.g. '19' to drop pitch_centered)")
     p.add_argument("--exclude", type=str, nargs="*", default=None,
                    help="Name substrings: layers containing one are skipped")
     p.add_argument("--lora_checkpoint", type=str, default=None,
@@ -1469,8 +1591,9 @@ def main():
                      help="one batched Newton-Schulz call per matrix shape instead of one per matrix (speed)")
     mod.add_argument("--allow-uniform-lr", action="store_true",
                      help="accept ONE learning rate for the spectral and the 1-D groups (default: refuse; the sign step moves a bias by the full lr, a matrix weight by ~lr/sqrt(max dim); give --mod-sign-lr instead, TRAINING.md D34)")
-    mod.add_argument("--modular-state-dtype", choices=["param", "fp32"], default="param",
-                     help="fp32 = optimizer state + fp32 master copy for low-precision (bf16) parameters")
+    mod.add_argument("--modular-state-dtype", choices=["param", "fp32"], default="fp32",
+                     help="fp32 (default) = optimizer state + fp32 master copy for low-precision (bf16/fp16) "
+                          "parameters (prevents F21 step rounding); param = parameter dtype (warns on bf16/fp16).")
     mod.add_argument("--modular-scalar-opt", choices=["sign", "adam"], default="sign",
                      help="sign-routed parameters (1-D, DoRA magnitudes, AdaLN emitters) by sign descent or Adam")
     mod.add_argument("--modular-sign-lr", type=float, default=None,
@@ -1506,6 +1629,26 @@ def main():
                      dest="modular_adam_momentum",
                      help="Momentum of the scalar Adam group (--modular-scalar-opt adam). Default: None = follow "
                           "--modular-beta1 (historical). Set it to vary the matrix momentum alone.")
+    mod.add_argument("--modular-spectral-slow-beta", type=float, default=0.0,
+                     dest="modular_spectral_slow_beta",
+                     help="Slow-EMA beta for 2-D Muon spectral matrices (MuonM flat-subspace post-NorMuon injection, "
+                          "0.0 = off, e.g. 0.985). Ramps up from --modular-beta1 over early steps.")
+    mod.add_argument("--modular-spectral-slow-weight", type=float, default=0.2,
+                     dest="modular_spectral_slow_weight",
+                     help="Relative norm weight of the flat-subspace slow-EMA injection on 2-D spectral matrices "
+                          "(default: 0.2, active only when --modular-spectral-slow-beta > 0).")
+    mod.add_argument("--modular-spectral-sharp-frac", type=float, default=0.1,
+                     dest="modular_spectral_sharp_frac",
+                     help="Fraction of singular subspace excluded as sharp curvature on 2-D spectral matrices "
+                          "(default: 0.1 = top 10%% excluded, slow EMA injected into bottom 90%% flat complement).")
+    mod.add_argument("--modular-adam-slow-beta", type=float, default=0.0,
+                     dest="modular_adam_slow_beta",
+                     help="Slow-EMA beta for the scalar/AdaLN Adam group (--modular-scalar-opt adam; 0.0 = off, "
+                          "e.g. 0.99). Kept separate from matrix slow momentum.")
+    mod.add_argument("--modular-adam-slow-weight", type=float, default=0.25,
+                     dest="modular_adam_slow_weight",
+                     help="Convex blend weight w in [0, 1] for scalar Adam slow EMA: d = (1-w)*m_fast + w*m_slow "
+                          "(preserves 1x persistent step scale so small DoRA magnitudes stay bounded; default: 0.25).")
     mod.add_argument("--modular-beta-precond", type=float, default=0.95,
                      dest="modular_beta_precond",
                      help="Preconditioner covariance EMA beta (default: 0.95)")
@@ -1574,6 +1717,12 @@ def main():
                    type=int, default=1, dest="accumulate_grad_batches")
     p.add_argument("--log_grad_snr", action="store_true",
                    help="log microbatch gradient cosine similarity and SNR")
+    p.add_argument("--grad-noise-scale", "--grad_noise_scale", type=int, default=0, dest="grad_noise_scale",
+                   help="every N optimizer steps log McCandlish B_simple over all trainable params (needs accumulate >= 2); 0 = off")
+    p.add_argument("--lr-schedule", "--lr_schedule", choices=("constant", "cosine"), default="constant", dest="lr_schedule",
+                   help="cosine: after warmup, cosine decay to --lr-min-frac x lr by --steps (WSD scheduler; for ModularOptimizer "
+                        "the optimizer's own warmup runs first). Pair with --modular-no-schedule-free.")
+    p.add_argument("--lr-min-frac", "--lr_min_frac", type=float, default=0.1, dest="lr_min_frac")
     p.add_argument("--holdout-crops", "--holdout_crops", type=int, default=0, dest="holdout_crops",
                    help="hold this many crops (whole source tracks) out of training and score them (HoldoutValCallback); 0 = off")
     p.add_argument("--holdout-seed", type=int, default=1234, dest="holdout_seed",

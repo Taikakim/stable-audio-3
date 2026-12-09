@@ -1,3 +1,4 @@
+# Last edited: WINTERMUTE 2026-12-09 — contourC_onset_dial pack (K&P resolution-n detail dial, kp_dial.py): 3-ch file + random n -> 4 ch
 # Last edited: WINTERMUTE 2026-11-23 — chroma12 pack (E27 dettato chroma adapter); drums4 pack (E27 drum leg)
 """mir_control.py — MIR-timeseries conditioning for SA3 training (EXPERIMENTS B7,
 Kim direct 2026-08-21: "train some really traditional models, using our mir data as
@@ -111,6 +112,12 @@ def pack_channel_index(pack: str):
         return list(range(4))
     if pack == "contour_l3":             # E24 arm B, W 2026-11-03: eval/e24_build_l3_pack.py, 13 K&P L3 shapes + note-on + sounding
         return list(range(15))
+    if pack == "contourC_onset":         # M1: centred pitch + voiced + explicit onset decay
+        return list(range(3))
+    if pack == "contourC_onset_dial":    # W 2026-12-09: contourC_onset file + K&P detail dial (kp_dial.py), 4th ch = 1/n
+        return list(range(4))
+    if pack == "kp_hier":                # M2/M3: K&P Polar Basis + Morris Skeleton + Temporal Arrows
+        return list(range(20))
     idx = []
     for f in PACKS[pack]:
         lo, hi = _OFFSETS[f]
@@ -178,24 +185,118 @@ def make_ctrl_metadata_wrapper(base_fn, ctrl_source: str, pack: str, stats,
             full = build_ctrl_array(stem + ".TIMESERIES.npz", stats)
         s = int(info.get("latent_crop_start", 0))
         L = int(info.get("latent_crop_length", full.shape[1]))
-        out["mir_ctrl"] = (full[:, s:s + L] if pack == "pianoroll" else full[idx][:, s:s + L])
+        if pack == "contourC_onset_dial":     # random resolution n per item; KP_DIAL_N env pins it (eval / probes)
+            from kp_dial import apply_dial, sample_n
+            pin = os.environ.get("KP_DIAL_N")
+            n = (None if pin in ("", "0", "full") else int(pin)) if pin is not None else sample_n(np.random.default_rng())
+            out["mir_ctrl"] = apply_dial(full[:3, s:s + L], n).astype(np.float16)
+        else:
+            out["mir_ctrl"] = (full[:, s:s + L] if pack == "pianoroll" else full[idx][:, s:s + L])
         return out
 
     return fn
 
 
 # ---------------------------------------------------------------------------
-# Conditioner (SAT MultiConditioner slot "mir_ctrl")
+# Temporal Morph Processor + Conditioner (SAT MultiConditioner slot "mir_ctrl")
 # ---------------------------------------------------------------------------
+class _DilatedResBlock1D(nn.Module):
+    def __init__(self, dim: int, dilation: int):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.GroupNorm(8, dim),
+            nn.SiLU(),
+            nn.Conv1d(dim, dim, 3, padding=dilation, dilation=dilation),
+            nn.GroupNorm(8, dim),
+            nn.SiLU(),
+            nn.Conv1d(dim, dim, 1),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.net(x)
+
+
+class TemporalMorphProcessor(nn.Module):
+    """Sequence encoder sitting between symbolic morph/MIDI features (B, C_in, T)
+    and the per-block zero-init DiT readouts (B, out_dim, T).
+
+    Combines multi-scale dilated 1D convolutions (local note/onset context) with a
+    2-layer bidirectional Transformer encoder (long-range phrase & self-reference).
+    """
+
+    def __init__(self, in_channels: int, out_dim: int = 256, nhead: int = 4, num_layers: int = 2,
+                 use_sin_pe: bool = True):
+        super().__init__()
+        self.in_channels = int(in_channels)
+        self.out_dim = int(out_dim)
+        self.use_sin_pe = bool(use_sin_pe)
+        self.conv_in = nn.Conv1d(self.in_channels, self.out_dim, kernel_size=5, padding=2)
+        self.res_blocks = nn.Sequential(*[_DilatedResBlock1D(self.out_dim, d) for d in (1, 2, 4, 8)])
+        enc_layer = nn.TransformerEncoderLayer(
+            d_model=self.out_dim,
+            nhead=nhead,
+            dim_feedforward=self.out_dim * 2,
+            dropout=0.0,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.tx = nn.TransformerEncoder(enc_layer, num_layers=num_layers)
+        self.norm_out = nn.LayerNorm(self.out_dim)
+
+    @staticmethod
+    def _sin_pe(T: int, D: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        half = D // 2
+        pos = torch.arange(T, device=device, dtype=torch.float32)[:, None]
+        div = torch.exp(torch.arange(half, device=device, dtype=torch.float32) * (-np.log(10000.0) / max(1, half)))
+        pe = torch.zeros(1, T, D, device=device, dtype=torch.float32)
+        pe[0, :, :half] = torch.sin(pos * div)
+        pe[0, :, half : half * 2] = torch.cos(pos * div)
+        return pe.to(dtype=dtype)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:  # (B, C_in, T) -> (B, out_dim, T)
+        h = self.conv_in(x)
+        h = self.res_blocks(h)
+        ht = h.transpose(1, 2)  # (B, T, D)
+        if self.use_sin_pe:
+            ht = ht + self._sin_pe(ht.shape[1], ht.shape[2], ht.device, ht.dtype)
+        ht = self.tx(ht)
+        ht = self.norm_out(ht)
+        return ht.transpose(1, 2).contiguous()
+
+
 class MirCtrlConditioner(nn.Module):
-    """List of per-item (C, Tcrop) arrays -> ((B, C, T) float32, (B,) mask).
+    """List of per-item (C, Tcrop) arrays -> ((B, C_out, T) float32, (B,) mask).
     Per-ITEM dropout (train mode only) = the control's CFG null: zeros through the
     zero-init projection are exactly the unconditioned model."""
 
-    def __init__(self, n_channels: int, dropout_prob: float = 0.2):
+    def __init__(
+        self,
+        n_channels: int,
+        dropout_prob: float = 0.2,
+        processor: str = "none",
+        proc_dim: int = 256,
+        group_dropout_prob: float = 0.0,
+        drop_channel_indices: tuple[int, ...] = (),
+        zero_channel_indices: tuple[int, ...] = (),
+    ):
         super().__init__()
         self.n_channels = int(n_channels)
         self.dropout_prob = float(dropout_prob)
+        self.processor_kind = str(processor)
+        self.group_dropout_prob = float(group_dropout_prob)
+        self.drop_channel_indices = tuple(int(i) for i in drop_channel_indices)
+        self.zero_channel_indices = tuple(int(i) for i in zero_channel_indices)
+        if self.processor_kind in ("temporal", "temporal_centered"):
+            self.processor = TemporalMorphProcessor(
+                self.n_channels,
+                out_dim=int(proc_dim),
+                use_sin_pe=(self.processor_kind == "temporal"),
+            )
+            self.out_channels = int(proc_dim)
+        else:
+            self.processor = None
+            self.out_channels = self.n_channels
 
     def forward(self, items, device):
         ts = []
@@ -206,9 +307,40 @@ class MirCtrlConditioner(nn.Module):
                 ts.append(torch.as_tensor(np.asarray(x), dtype=torch.float32, device=device))
         t = torch.stack(ts, 0)
         assert t.shape[1] == self.n_channels, (t.shape, self.n_channels)
+
+        keep = None
         if self.training and self.dropout_prob > 0:
             keep = (torch.rand(t.shape[0], device=t.device) >= self.dropout_prob)
             t = t * keep[:, None, None]
+
+        if len(self.zero_channel_indices) > 0:
+            t = t.clone()
+            t[:, self.zero_channel_indices, :] = 0.0
+
+        # Optional per-item channel-group dropout (e.g. drop radius + pitch_centered 50% of steps)
+        if self.training and self.group_dropout_prob > 0 and len(self.drop_channel_indices) > 0:
+            g_keep = (torch.rand(t.shape[0], device=t.device) >= self.group_dropout_prob).to(t.dtype)
+            t = t.clone()
+            t[:, self.drop_channel_indices, :] *= g_keep[:, None, None]
+
+        if self.processor is not None:
+            p_dtype = next(self.processor.parameters()).dtype
+            t_in = t.to(dtype=p_dtype)
+            if self.processor_kind == "temporal_centered":
+                # Subtract the zero-input baseline processor(0) so unvoiced/zero passages map
+                # smoothly to 0 without a discontinuous LayerNorm(_sin_pe + bias) carrier shift.
+                z0 = torch.zeros((1, t_in.shape[1], t_in.shape[2]), device=t_in.device, dtype=p_dtype)
+                t = (self.processor(t_in) - self.processor(z0)).to(dtype=torch.float32)
+            else:
+                t = self.processor(t_in).to(dtype=torch.float32)
+            # Zero out CFG-dropped items AFTER processor as well so bias terms never leak into uncond
+            if keep is not None:
+                t = t * keep[:, None, None]
+            else:
+                # At inference, exact all-zero input (CFG uncond) must map to exact zeros
+                is_nonzero = (torch.stack(ts, 0).abs().amax(dim=(1, 2)) > 0).to(t.dtype)
+                t = t * is_nonzero[:, None, None]
+
         mask = torch.ones(t.shape[0], 1, dtype=torch.bool, device=t.device)
         return t, mask
 
